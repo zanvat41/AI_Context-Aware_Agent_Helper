@@ -30,3 +30,6 @@ venv/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local documents
+OpenClaw_Commercial_Agent_Roles_JD.docx
