@@ -137,3 +137,239 @@ class SQLiteSessionStore:
                 (session_id,),
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
+
+    def count_messages(self, session_id: str) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return int(row["total"])
+
+    def count_events(self, session_id: str) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return int(row["total"])
+
+    def count_all_messages(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute("SELECT COUNT(*) AS total FROM messages").fetchone()
+        return int(row["total"])
+
+    def count_all_events(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute("SELECT COUNT(*) AS total FROM events").fetchone()
+        return int(row["total"])
+
+    def count_sessions_with_errors(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(DISTINCT session_id) AS total
+                FROM events
+                WHERE event_type IN ('error', 'RuntimeEventType.error')
+                """
+            ).fetchone()
+        return int(row["total"])
+
+    def list_messages_paginated(self, session_id: str, limit: int, offset: int) -> list[ChatMessage]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT role, content, metadata
+                FROM messages
+                WHERE session_id = ?
+                ORDER BY id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (session_id, limit, offset),
+            ).fetchall()
+        return [
+            ChatMessage(role=row["role"], content=row["content"], metadata=json.loads(row["metadata"]))
+            for row in rows
+        ]
+
+    def list_events_paginated(self, session_id: str, limit: int, offset: int) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload
+                FROM events
+                WHERE session_id = ?
+                ORDER BY id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (session_id, limit, offset),
+            ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def count_sessions(
+        self,
+        *,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> int:
+        where_sql, params = self._build_session_filter_where(
+            created_after=created_after,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM sessions s {where_sql}",
+                params,
+            ).fetchone()
+        return int(row["total"])
+
+    def list_sessions(
+        self,
+        limit: int,
+        offset: int,
+        *,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> list[dict[str, object]]:
+        where_sql, params = self._build_session_filter_where(
+            created_after=created_after,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT
+                    s.session_id AS session_id,
+                    s.created_at AS created_at,
+                    COALESCE(m.message_count, 0) AS message_count,
+                    COALESCE(e.event_count, 0) AS event_count
+                FROM sessions s
+                LEFT JOIN (
+                    SELECT session_id, COUNT(*) AS message_count
+                    FROM messages
+                    GROUP BY session_id
+                ) m ON m.session_id = s.session_id
+                LEFT JOIN (
+                    SELECT session_id, COUNT(*) AS event_count
+                    FROM events
+                    GROUP BY session_id
+                ) e ON e.session_id = s.session_id
+                {where_sql}
+                ORDER BY s.created_at DESC, s.session_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+        return [
+            {
+                "session_id": row["session_id"],
+                "created_at": row["created_at"],
+                "message_count": int(row["message_count"]),
+                "event_count": int(row["event_count"]),
+            }
+            for row in rows
+        ]
+
+    def _build_session_filter_where(
+        self,
+        *,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> tuple[str, list[object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+
+        if created_after:
+            clauses.append("s.created_at >= ?")
+            params.append(created_after)
+        if created_before:
+            clauses.append("s.created_at <= ?")
+            params.append(created_before)
+        if has_errors is True:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM events e2 WHERE e2.session_id = s.session_id "
+                "AND e2.event_type IN ('error', 'RuntimeEventType.error'))"
+            )
+        elif has_errors is False:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.session_id = s.session_id "
+                "AND e2.event_type IN ('error', 'RuntimeEventType.error'))"
+            )
+
+        if not clauses:
+            return "", params
+        return f"WHERE {' AND '.join(clauses)}", params
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+
+            connection.execute(
+                "DELETE FROM messages WHERE session_id = ?",
+                (session_id,),
+            )
+            connection.execute(
+                "DELETE FROM events WHERE session_id = ?",
+                (session_id,),
+            )
+            connection.execute(
+                "DELETE FROM sessions WHERE session_id = ?",
+                (session_id,),
+            )
+
+        return True
+
+    def list_session_ids_for_cleanup(
+        self,
+        *,
+        limit: int,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> list[str]:
+        where_sql, params = self._build_session_filter_where(
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT s.session_id AS session_id
+                FROM sessions s
+                {where_sql}
+                ORDER BY s.created_at ASC, s.session_id ASC
+                LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+        return [str(row["session_id"]) for row in rows]
+
+    def delete_sessions(self, session_ids: list[str]) -> int:
+        if not session_ids:
+            return 0
+
+        with self._connect() as connection:
+            placeholders = ",".join("?" for _ in session_ids)
+            connection.execute(
+                f"DELETE FROM messages WHERE session_id IN ({placeholders})",
+                session_ids,
+            )
+            connection.execute(
+                f"DELETE FROM events WHERE session_id IN ({placeholders})",
+                session_ids,
+            )
+            result = connection.execute(
+                f"DELETE FROM sessions WHERE session_id IN ({placeholders})",
+                session_ids,
+            )
+        return int(result.rowcount)

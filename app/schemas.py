@@ -52,6 +52,14 @@ class ApiNotFoundDetail(BaseModel):
     session_id: str | None = None
 
 
+class ApiBadRequestDetail(BaseModel):
+    type: str = "bad_request"
+    stage: str
+    message: str
+    field: str | None = None
+    value: str | None = None
+
+
 class MemoryRecord(BaseModel):
     key: str
     value: str
@@ -80,6 +88,101 @@ class ReplayResponse(BaseModel):
     summary: ReplaySummary
     messages: list[dict[str, Any]]
     events: list[dict[str, Any]]
+
+
+class SessionSummaryResponse(BaseModel):
+    session_id: str
+    created_at: str
+    message_count: int
+    event_count: int
+
+
+class SessionListResponse(BaseModel):
+    limit: int
+    offset: int
+    count: int
+    total: int
+    created_after: str | None = None
+    created_before: str | None = None
+    has_errors: bool | None = None
+    sessions: list[SessionSummaryResponse] = Field(default_factory=list)
+
+
+class SessionDeleteResponse(BaseModel):
+    session_id: str
+    deleted: bool
+
+
+class SessionMessagesResponse(BaseModel):
+    session_id: str
+    limit: int
+    offset: int
+    count: int
+    total: int
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionEventsResponse(BaseModel):
+    session_id: str
+    limit: int
+    offset: int
+    count: int
+    total: int
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionExportResponse(BaseModel):
+    session_id: str
+    valid: bool
+    issues: list[str]
+    summary: ReplaySummary
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionStatsResponse(BaseModel):
+    total_sessions: int
+    sessions_with_errors: int
+    sessions_without_errors: int
+    total_messages: int
+    total_events: int
+
+
+class SessionCleanupResponse(BaseModel):
+    dry_run: bool
+    max_delete: int
+    created_before: str | None = None
+    has_errors: bool | None = None
+    matched_count: int
+    deleted_count: int
+    deleted_session_ids: list[str] = Field(default_factory=list)
+
+
+class DatabaseDiagnosticsResponse(BaseModel):
+    db_path: str
+    file_exists: bool
+    total_sessions: int
+    total_messages: int
+    total_events: int
+
+
+class KnowledgeDiagnosticsResponse(BaseModel):
+    base_path: str
+    chunk_count: int
+    source_count: int
+
+
+class RuntimeDiagnosticsResponse(BaseModel):
+    active_sessions: int
+    max_transcript_messages: int
+    model_mode: str
+
+
+class DiagnosticsResponse(BaseModel):
+    status: str
+    runtime: RuntimeDiagnosticsResponse
+    database: DatabaseDiagnosticsResponse
+    knowledge: KnowledgeDiagnosticsResponse
 
 
 class KnowledgeChunkResponse(BaseModel):

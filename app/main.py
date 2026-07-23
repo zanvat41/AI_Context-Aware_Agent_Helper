@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+from io import BytesIO
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -9,13 +11,22 @@ from dotenv import load_dotenv
 from app.runtime import DemoAgentRuntime
 from app.replay import build_replay_summary, validate_transcript
 from app.schemas import (
+    ApiBadRequestDetail,
     ApiErrorDetail,
     ApiNotFoundDetail,
     ChatRequest,
     ChatResponse,
+    SessionCleanupResponse,
+    DiagnosticsResponse,
     KnowledgeSearchResponse,
     KnowledgeStatusResponse,
     ReplayResponse,
+    SessionDeleteResponse,
+    SessionExportResponse,
+    SessionEventsResponse,
+    SessionListResponse,
+    SessionMessagesResponse,
+    SessionStatsResponse,
 )
 
 app = FastAPI(title="AI Context-Aware Agent Helper")
@@ -29,6 +40,13 @@ INTERNAL_ERROR_RESPONSE = {
     }
 }
 
+BAD_REQUEST_RESPONSE = {
+    400: {
+        "model": ApiBadRequestDetail,
+        "description": "Structured bad-request validation error.",
+    }
+}
+
 SESSION_NOT_FOUND_RESPONSE = {
     404: {
         "model": ApiNotFoundDetail,
@@ -39,6 +57,23 @@ SESSION_NOT_FOUND_RESPONSE = {
 SESSION_ROUTE_RESPONSES = {
     **SESSION_NOT_FOUND_RESPONSE,
     **INTERNAL_ERROR_RESPONSE,
+}
+
+SESSION_FILTER_ROUTE_RESPONSES = {
+    **BAD_REQUEST_RESPONSE,
+    **INTERNAL_ERROR_RESPONSE,
+}
+
+SESSION_EXPORT_DOWNLOAD_RESPONSES = {
+    200: {
+        "description": "Session export file download.",
+        "content": {
+            "application/json": {
+                "schema": {"type": "string", "format": "binary"},
+            }
+        },
+    },
+    **SESSION_ROUTE_RESPONSES,
 }
 
 
@@ -62,9 +97,49 @@ def _session_not_found_error(stage: str, session_id: str, hint: str) -> HTTPExce
     return HTTPException(status_code=404, detail=detail.model_dump(exclude_none=True))
 
 
+def _bad_request_error(stage: str, message: str, field: str, value: str) -> HTTPException:
+    detail = ApiBadRequestDetail(
+        stage=stage,
+        message=message,
+        field=field,
+        value=value,
+    )
+    return HTTPException(status_code=400, detail=detail.model_dump(exclude_none=True))
+
+
+def _normalize_datetime_filter(value: str, field: str, stage: str) -> str:
+    candidate = value.strip()
+    if not candidate:
+        raise _bad_request_error(stage, "datetime filter cannot be empty", field, value)
+
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError:
+        raise _bad_request_error(
+            stage,
+            "invalid datetime format; use ISO-8601 or YYYY-MM-DD HH:MM:SS",
+            field,
+            value,
+        )
+
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/diagnostics", response_model=DiagnosticsResponse, responses=INTERNAL_ERROR_RESPONSE)
+def diagnostics() -> DiagnosticsResponse:
+    try:
+        payload = runtime.get_diagnostics()
+    except Exception as exc:
+        raise _internal_error("diagnostics", exc) from exc
+
+    return DiagnosticsResponse(**payload)
 
 
 @app.get("/config", responses=INTERNAL_ERROR_RESPONSE)
@@ -109,6 +184,82 @@ def create_session() -> dict[str, str]:
         return {"session_id": state.session_id}
     except Exception as exc:
         raise _internal_error("create_session", exc) from exc
+
+
+@app.get("/sessions", response_model=SessionListResponse, responses=SESSION_FILTER_ROUTE_RESPONSES)
+def list_sessions(
+    limit: int = 20,
+    offset: int = 0,
+    created_after: str | None = None,
+    created_before: str | None = None,
+    has_errors: bool | None = None,
+) -> SessionListResponse:
+    if created_after is not None:
+        created_after = _normalize_datetime_filter(created_after, "created_after", "list_sessions")
+    if created_before is not None:
+        created_before = _normalize_datetime_filter(created_before, "created_before", "list_sessions")
+
+    try:
+        payload = runtime.list_sessions(
+            limit=limit,
+            offset=offset,
+            created_after=created_after,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+    except Exception as exc:
+        raise _internal_error("list_sessions", exc) from exc
+    return SessionListResponse(**payload)
+
+
+@app.get("/sessions/stats", response_model=SessionStatsResponse, responses=INTERNAL_ERROR_RESPONSE)
+def session_stats() -> SessionStatsResponse:
+    try:
+        payload = runtime.get_session_stats()
+    except Exception as exc:
+        raise _internal_error("session_stats", exc) from exc
+
+    return SessionStatsResponse(**payload)
+
+
+@app.delete("/sessions/{session_id}", response_model=SessionDeleteResponse, responses=SESSION_ROUTE_RESPONSES)
+def delete_session(session_id: str) -> SessionDeleteResponse:
+    try:
+        deleted = runtime.delete_session(session_id)
+    except Exception as exc:
+        raise _internal_error("delete_session", exc, session_id=session_id) from exc
+
+    if not deleted:
+        raise _session_not_found_error(
+            "delete_session",
+            session_id,
+            "Use POST /sessions first and pass an existing session_id.",
+        )
+
+    return SessionDeleteResponse(session_id=session_id, deleted=True)
+
+
+@app.post("/sessions/cleanup", response_model=SessionCleanupResponse, responses=SESSION_FILTER_ROUTE_RESPONSES)
+def cleanup_sessions(
+    dry_run: bool = True,
+    max_delete: int = 100,
+    created_before: str | None = None,
+    has_errors: bool | None = None,
+) -> SessionCleanupResponse:
+    if created_before is not None:
+        created_before = _normalize_datetime_filter(created_before, "created_before", "cleanup_sessions")
+
+    try:
+        payload = runtime.cleanup_sessions(
+            dry_run=dry_run,
+            max_delete=max_delete,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+    except Exception as exc:
+        raise _internal_error("cleanup_sessions", exc) from exc
+
+    return SessionCleanupResponse(**payload)
 
 
 @app.post("/chat", response_model=ChatResponse, responses=SESSION_ROUTE_RESPONSES)
@@ -187,4 +338,77 @@ def replay(session_id: str) -> ReplayResponse:
         summary=summary,
         messages=[message.model_dump() for message in messages],
         events=events,
+    )
+
+
+@app.get("/sessions/{session_id}/messages", response_model=SessionMessagesResponse, responses=SESSION_ROUTE_RESPONSES)
+def session_messages(session_id: str, limit: int = 50, offset: int = 0) -> SessionMessagesResponse:
+    try:
+        runtime.get_session(session_id)
+        payload = runtime.list_session_messages(session_id, limit=limit, offset=offset)
+    except KeyError:
+        raise _session_not_found_error(
+            "session_messages",
+            session_id,
+            "Use POST /sessions first and pass an existing session_id.",
+        )
+    except Exception as exc:
+        raise _internal_error("session_messages", exc, session_id=session_id) from exc
+
+    return SessionMessagesResponse(**payload)
+
+
+@app.get("/sessions/{session_id}/events", response_model=SessionEventsResponse, responses=SESSION_ROUTE_RESPONSES)
+def session_events(session_id: str, limit: int = 50, offset: int = 0) -> SessionEventsResponse:
+    try:
+        runtime.get_session(session_id)
+        payload = runtime.list_session_events(session_id, limit=limit, offset=offset)
+    except KeyError:
+        raise _session_not_found_error(
+            "session_events",
+            session_id,
+            "Use POST /sessions first and pass an existing session_id.",
+        )
+    except Exception as exc:
+        raise _internal_error("session_events", exc, session_id=session_id) from exc
+
+    return SessionEventsResponse(**payload)
+
+
+@app.get("/sessions/{session_id}/export", response_model=SessionExportResponse, responses=SESSION_ROUTE_RESPONSES)
+def session_export(session_id: str) -> SessionExportResponse:
+    try:
+        payload = runtime.export_session(session_id)
+    except KeyError:
+        raise _session_not_found_error(
+            "session_export",
+            session_id,
+            "Use POST /sessions first and pass an existing session_id.",
+        )
+    except Exception as exc:
+        raise _internal_error("session_export", exc, session_id=session_id) from exc
+
+    return SessionExportResponse(**payload)
+
+
+@app.get("/sessions/{session_id}/export/download", responses=SESSION_EXPORT_DOWNLOAD_RESPONSES)
+def session_export_download(session_id: str, pretty: bool = False) -> StreamingResponse:
+    try:
+        payload = runtime.export_session(session_id)
+    except KeyError:
+        raise _session_not_found_error(
+            "session_export_download",
+            session_id,
+            "Use POST /sessions first and pass an existing session_id.",
+        )
+    except Exception as exc:
+        raise _internal_error("session_export_download", exc, session_id=session_id) from exc
+
+    filename = f"session-{session_id}-export.json"
+    export_json = json.dumps(payload, ensure_ascii=False, indent=2 if pretty else None)
+    export_bytes = BytesIO(export_json.encode("utf-8"))
+    return StreamingResponse(
+        export_bytes,
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename=\"{filename}\""},
     )

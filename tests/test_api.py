@@ -14,6 +14,39 @@ def test_health_check(client: TestClient) -> None:
     assert response.json() == {"status": "ok"}
 
 
+def test_diagnostics_endpoint_returns_runtime_database_and_knowledge_health(client: TestClient) -> None:
+    response = client.get("/diagnostics")
+    assert response.status_code == 200
+
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert {"active_sessions", "max_transcript_messages", "model_mode"} <= set(payload["runtime"])
+    assert {"db_path", "file_exists", "total_sessions", "total_messages", "total_events"} <= set(
+        payload["database"]
+    )
+    assert {"base_path", "chunk_count", "source_count"} <= set(payload["knowledge"])
+
+
+def test_diagnostics_runtime_failure_returns_structured_http_error(
+    client: TestClient,
+    main_app_module,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_get_diagnostics() -> dict[str, object]:
+        raise RuntimeError("diagnostics failed")
+
+    monkeypatch.setattr(main_app_module.runtime, "get_diagnostics", broken_get_diagnostics)
+    response = client.get("/diagnostics")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail["type"] == RuntimeEventType.error.value
+    assert detail["stage"] == "diagnostics"
+    assert detail["error_type"] == "RuntimeError"
+    assert detail["message"] == "diagnostics failed"
+    assert "session_id" not in detail
+
+
 def test_config_endpoint(client: TestClient) -> None:
     response = client.get("/config")
     assert response.status_code == 200
@@ -301,6 +334,111 @@ def test_create_session_failure_returns_structured_http_error(
     assert "session_id" not in detail
 
 
+def test_list_sessions_endpoint_returns_paginated_summaries(client: TestClient) -> None:
+    first = client.post("/sessions")
+    second = client.post("/sessions")
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    response = client.get("/sessions", params={"limit": 1, "offset": 0})
+    assert response.status_code == 200
+
+    payload = response.json()
+    assert payload["limit"] == 1
+    assert payload["offset"] == 0
+    assert payload["count"] <= 1
+    assert payload["total"] >= 2
+    assert isinstance(payload["sessions"], list)
+    assert payload["sessions"]
+    assert {"session_id", "created_at", "message_count", "event_count"} <= set(payload["sessions"][0])
+
+
+def test_list_sessions_endpoint_clamps_inputs(client: TestClient) -> None:
+    client.post("/sessions")
+    response = client.get("/sessions", params={"limit": 9999, "offset": -42})
+    assert response.status_code == 200
+
+    payload = response.json()
+    assert payload["limit"] == 100
+    assert payload["offset"] == 0
+
+
+def test_list_sessions_endpoint_filters_by_has_errors(client: TestClient, main_app_module) -> None:
+    first = client.post("/sessions")
+    second = client.post("/sessions")
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    session_with_error = first.json()["session_id"]
+    main_app_module.runtime.session_store.add_event(
+        session_with_error,
+        {"type": "error", "stage": "test", "message": "boom"},
+    )
+
+    with_errors = client.get("/sessions", params={"has_errors": "true"})
+    assert with_errors.status_code == 200
+    with_payload = with_errors.json()
+    assert with_payload["has_errors"] is True
+    assert any(item["session_id"] == session_with_error for item in with_payload["sessions"])
+
+    without_errors = client.get("/sessions", params={"has_errors": "false"})
+    assert without_errors.status_code == 200
+    without_payload = without_errors.json()
+    assert without_payload["has_errors"] is False
+    assert all(item["session_id"] != session_with_error for item in without_payload["sessions"])
+
+
+def test_list_sessions_endpoint_filters_by_date_bounds(client: TestClient) -> None:
+    client.post("/sessions")
+
+    response = client.get(
+        "/sessions",
+        params={
+            "created_after": "2999-01-01 00:00:00",
+            "created_before": "2999-12-31 23:59:59",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["created_after"] == "2999-01-01 00:00:00"
+    assert payload["created_before"] == "2999-12-31 23:59:59"
+    assert payload["count"] == 0
+
+
+def test_list_sessions_invalid_datetime_filter_returns_structured_400(client: TestClient) -> None:
+    response = client.get("/sessions", params={"created_before": "not-a-date"})
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["type"] == "bad_request"
+    assert detail["stage"] == "list_sessions"
+    assert detail["field"] == "created_before"
+
+
+def test_delete_session_endpoint_removes_session(client: TestClient) -> None:
+    created = client.post("/sessions")
+    assert created.status_code == 200
+    session_id = created.json()["session_id"]
+
+    deleted = client.delete(f"/sessions/{session_id}")
+    assert deleted.status_code == 200
+    payload = deleted.json()
+    assert payload["session_id"] == session_id
+    assert payload["deleted"] is True
+
+    replay = client.get(f"/sessions/{session_id}/replay")
+    assert replay.status_code == 404
+
+
+def test_delete_session_unknown_returns_structured_404(client: TestClient) -> None:
+    response = client.delete("/sessions/not-real")
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["type"] == "not_found"
+    assert detail["stage"] == "delete_session"
+    assert detail["session_id"] == "not-real"
+    assert "existing session_id" in detail["hint"].lower()
+
+
 def test_replay_runtime_failure_returns_structured_http_error(
     client: TestClient,
     main_app_module,
@@ -321,6 +459,209 @@ def test_replay_runtime_failure_returns_structured_http_error(
     assert detail["error_type"] == "RuntimeError"
     assert detail["message"] == "replay failed"
     assert detail["session_id"] == session_id
+
+
+def test_session_messages_and_events_endpoints_paginate(client: TestClient) -> None:
+    created = client.post("/sessions")
+    assert created.status_code == 200
+    session_id = created.json()["session_id"]
+
+    for i in range(3):
+        turn = client.post("/chat", json={"session_id": session_id, "message": f"hello {i}"})
+        assert turn.status_code == 200
+
+    messages = client.get(f"/sessions/{session_id}/messages", params={"limit": 2, "offset": 1})
+    assert messages.status_code == 200
+    messages_payload = messages.json()
+    assert messages_payload["session_id"] == session_id
+    assert messages_payload["limit"] == 2
+    assert messages_payload["offset"] == 1
+    assert messages_payload["count"] <= 2
+    assert messages_payload["total"] >= 7
+    assert isinstance(messages_payload["messages"], list)
+    if messages_payload["messages"]:
+        assert {"role", "content", "metadata"} <= set(messages_payload["messages"][0])
+
+    events = client.get(f"/sessions/{session_id}/events", params={"limit": 3, "offset": 0})
+    assert events.status_code == 200
+    events_payload = events.json()
+    assert events_payload["session_id"] == session_id
+    assert events_payload["limit"] == 3
+    assert events_payload["offset"] == 0
+    assert events_payload["count"] <= 3
+    assert events_payload["total"] >= 1
+    assert isinstance(events_payload["events"], list)
+    if events_payload["events"]:
+        assert "type" in events_payload["events"][0]
+
+
+def test_session_messages_and_events_unknown_session_returns_404(client: TestClient) -> None:
+    unknown_messages = client.get("/sessions/nope/messages")
+    assert unknown_messages.status_code == 404
+    unknown_messages_detail = unknown_messages.json()["detail"]
+    assert unknown_messages_detail["type"] == "not_found"
+    assert unknown_messages_detail["stage"] == "session_messages"
+
+    unknown_events = client.get("/sessions/nope/events")
+    assert unknown_events.status_code == 404
+    unknown_events_detail = unknown_events.json()["detail"]
+    assert unknown_events_detail["type"] == "not_found"
+    assert unknown_events_detail["stage"] == "session_events"
+
+
+def test_session_export_endpoint_returns_replay_bundle(client: TestClient) -> None:
+    created = client.post("/sessions")
+    assert created.status_code == 200
+    session_id = created.json()["session_id"]
+
+    turn = client.post("/chat", json={"session_id": session_id, "message": "export this"})
+    assert turn.status_code == 200
+
+    exported = client.get(f"/sessions/{session_id}/export")
+    assert exported.status_code == 200
+    payload = exported.json()
+    assert payload["session_id"] == session_id
+    assert isinstance(payload["valid"], bool)
+    assert isinstance(payload["issues"], list)
+    assert {"message_count", "event_count", "checksum", "has_compaction", "has_errors", "rehydrated"} <= set(
+        payload["summary"]
+    )
+    assert payload["summary"]["message_count"] == len(payload["messages"])
+    assert payload["summary"]["event_count"] == len(payload["events"])
+
+
+def test_session_export_unknown_session_returns_404(client: TestClient) -> None:
+    response = client.get("/sessions/nope/export")
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["type"] == "not_found"
+    assert detail["stage"] == "session_export"
+
+
+def test_session_export_download_returns_attachment(client: TestClient) -> None:
+    created = client.post("/sessions")
+    assert created.status_code == 200
+    session_id = created.json()["session_id"]
+
+    turn = client.post("/chat", json={"session_id": session_id, "message": "download this"})
+    assert turn.status_code == 200
+
+    export_response = client.get(f"/sessions/{session_id}/export/download")
+    assert export_response.status_code == 200
+    assert export_response.headers["content-type"].startswith("application/json")
+    content_disposition = export_response.headers.get("content-disposition", "")
+    assert "attachment" in content_disposition
+    assert f"session-{session_id}-export.json" in content_disposition
+
+    payload = export_response.json()
+    assert payload["session_id"] == session_id
+    assert "summary" in payload
+    assert isinstance(payload["messages"], list)
+    assert isinstance(payload["events"], list)
+
+
+def test_session_export_download_unknown_session_returns_404(client: TestClient) -> None:
+    response = client.get("/sessions/nope/export/download")
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["type"] == "not_found"
+    assert detail["stage"] == "session_export_download"
+
+
+def test_session_stats_endpoint_returns_workspace_aggregates(client: TestClient, main_app_module) -> None:
+    first = client.post("/sessions")
+    second = client.post("/sessions")
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    session_with_error = first.json()["session_id"]
+    main_app_module.runtime.session_store.add_event(
+        session_with_error,
+        {"type": "error", "stage": "test", "message": "boom"},
+    )
+
+    stats = client.get("/sessions/stats")
+    assert stats.status_code == 200
+    payload = stats.json()
+    assert payload["total_sessions"] >= 2
+    assert payload["sessions_with_errors"] >= 1
+    assert payload["sessions_without_errors"] >= 0
+    assert payload["total_messages"] >= 2
+    assert payload["total_events"] >= 3
+
+
+def test_session_stats_runtime_failure_returns_structured_http_error(
+    client: TestClient,
+    main_app_module,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_get_session_stats() -> dict[str, int]:
+        raise RuntimeError("session stats failed")
+
+    monkeypatch.setattr(main_app_module.runtime, "get_session_stats", broken_get_session_stats)
+    response = client.get("/sessions/stats")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail["type"] == RuntimeEventType.error.value
+    assert detail["stage"] == "session_stats"
+    assert detail["error_type"] == "RuntimeError"
+    assert detail["message"] == "session stats failed"
+    assert "session_id" not in detail
+
+
+def test_cleanup_sessions_dry_run_preview_does_not_delete(client: TestClient) -> None:
+    first = client.post("/sessions")
+    second = client.post("/sessions")
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    preview = client.post("/sessions/cleanup", params={"dry_run": "true", "max_delete": 1})
+    assert preview.status_code == 200
+    payload = preview.json()
+    assert payload["dry_run"] is True
+    assert payload["max_delete"] == 1
+    assert payload["matched_count"] <= 1
+    assert payload["deleted_count"] == 0
+
+    stats_after_preview = client.get("/sessions/stats")
+    assert stats_after_preview.status_code == 200
+    assert stats_after_preview.json()["total_sessions"] >= 2
+
+
+def test_cleanup_sessions_execute_deletes_candidates(client: TestClient) -> None:
+    first = client.post("/sessions")
+    second = client.post("/sessions")
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    cleanup = client.post("/sessions/cleanup", params={"dry_run": "false", "max_delete": 2})
+    assert cleanup.status_code == 200
+    payload = cleanup.json()
+    assert payload["dry_run"] is False
+    assert payload["matched_count"] <= 2
+    assert payload["deleted_count"] == payload["matched_count"]
+
+    for session_id in payload["deleted_session_ids"]:
+        replay = client.get(f"/sessions/{session_id}/replay")
+        assert replay.status_code == 404
+
+
+def test_cleanup_sessions_clamps_max_delete(client: TestClient) -> None:
+    client.post("/sessions")
+    response = client.post("/sessions/cleanup", params={"max_delete": 9999})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["max_delete"] == 500
+
+
+def test_cleanup_sessions_invalid_datetime_filter_returns_structured_400(client: TestClient) -> None:
+    response = client.post("/sessions/cleanup", params={"created_before": "bad-date"})
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["type"] == "bad_request"
+    assert detail["stage"] == "cleanup_sessions"
+    assert detail["field"] == "created_before"
 
 
 def test_chat_stream_setup_failure_returns_structured_http_error(

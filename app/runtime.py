@@ -9,6 +9,7 @@ from app.agent import build_demo_chain
 from app.llm import get_model_config
 from app.knowledge import KnowledgeBase
 from app.memory import InMemoryStore
+from app.replay import build_replay_summary, validate_transcript
 from app.schemas import ChatMessage, MemoryRecord, RuntimeEventType
 from app.storage import SQLiteSessionStore
 from app.tools import build_lookup_knowledge_tool, build_lookup_memory_tool
@@ -372,4 +373,163 @@ class DemoAgentRuntime:
                 }
                 for chunk in hits
             ],
+        }
+
+    def list_sessions(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        *,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> dict[str, object]:
+        normalized_limit = max(1, min(limit, 100))
+        normalized_offset = max(0, offset)
+        sessions = self.session_store.list_sessions(
+            normalized_limit,
+            normalized_offset,
+            created_after=created_after,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+        total = self.session_store.count_sessions(
+            created_after=created_after,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+        return {
+            "limit": normalized_limit,
+            "offset": normalized_offset,
+            "count": len(sessions),
+            "total": total,
+            "created_after": created_after,
+            "created_before": created_before,
+            "has_errors": has_errors,
+            "sessions": sessions,
+        }
+
+    def delete_session(self, session_id: str) -> bool:
+        deleted = self.session_store.delete_session(session_id)
+        if not deleted:
+            return False
+
+        self.sessions.pop(session_id, None)
+        self.memory_store.records.pop(session_id, None)
+        return True
+
+    def list_session_messages(self, session_id: str, limit: int = 50, offset: int = 0) -> dict[str, object]:
+        normalized_limit = max(1, min(limit, 200))
+        normalized_offset = max(0, offset)
+        messages = self.session_store.list_messages_paginated(session_id, normalized_limit, normalized_offset)
+        total = self.session_store.count_messages(session_id)
+        return {
+            "session_id": session_id,
+            "limit": normalized_limit,
+            "offset": normalized_offset,
+            "count": len(messages),
+            "total": total,
+            "messages": [message.model_dump() for message in messages],
+        }
+
+    def list_session_events(self, session_id: str, limit: int = 50, offset: int = 0) -> dict[str, object]:
+        normalized_limit = max(1, min(limit, 200))
+        normalized_offset = max(0, offset)
+        events = self.session_store.list_events_paginated(session_id, normalized_limit, normalized_offset)
+        total = self.session_store.count_events(session_id)
+        return {
+            "session_id": session_id,
+            "limit": normalized_limit,
+            "offset": normalized_offset,
+            "count": len(events),
+            "total": total,
+            "events": events,
+        }
+
+    def export_session(self, session_id: str) -> dict[str, object]:
+        state = self.get_session(session_id)
+        messages = self.replay_session(session_id)
+        events = self.replay_events(session_id)
+        replay_check = validate_transcript(messages)
+        summary = build_replay_summary(messages, events, rehydrated=state.rehydrated)
+        return {
+            "session_id": session_id,
+            "valid": replay_check.valid,
+            "issues": replay_check.issues,
+            "summary": summary.model_dump(),
+            "messages": [message.model_dump() for message in messages],
+            "events": events,
+        }
+
+    def get_session_stats(self) -> dict[str, int]:
+        total_sessions = self.session_store.count_sessions()
+        sessions_with_errors = self.session_store.count_sessions_with_errors()
+        total_messages = self.session_store.count_all_messages()
+        total_events = self.session_store.count_all_events()
+        sessions_without_errors = max(total_sessions - sessions_with_errors, 0)
+        return {
+            "total_sessions": total_sessions,
+            "sessions_with_errors": sessions_with_errors,
+            "sessions_without_errors": sessions_without_errors,
+            "total_messages": total_messages,
+            "total_events": total_events,
+        }
+
+    def get_diagnostics(self) -> dict[str, object]:
+        total_sessions = self.session_store.count_sessions()
+        total_messages = self.session_store.count_all_messages()
+        total_events = self.session_store.count_all_events()
+        knowledge_summary = self.knowledge_base.summary()
+
+        return {
+            "status": "ok",
+            "runtime": {
+                "active_sessions": len(self.sessions),
+                "max_transcript_messages": self.max_transcript_messages,
+                "model_mode": self.model_mode,
+            },
+            "database": {
+                "db_path": str(self.session_store.db_path),
+                "file_exists": self.session_store.db_path.exists(),
+                "total_sessions": total_sessions,
+                "total_messages": total_messages,
+                "total_events": total_events,
+            },
+            "knowledge": {
+                "base_path": str(knowledge_summary["base_path"]),
+                "chunk_count": int(knowledge_summary["chunk_count"]),
+                "source_count": int(knowledge_summary["source_count"]),
+            },
+        }
+
+    def cleanup_sessions(
+        self,
+        *,
+        dry_run: bool = True,
+        max_delete: int = 100,
+        created_before: str | None = None,
+        has_errors: bool | None = None,
+    ) -> dict[str, object]:
+        normalized_max_delete = max(1, min(max_delete, 500))
+        candidate_ids = self.session_store.list_session_ids_for_cleanup(
+            limit=normalized_max_delete,
+            created_before=created_before,
+            has_errors=has_errors,
+        )
+
+        deleted_count = 0
+        if not dry_run and candidate_ids:
+            deleted_count = self.session_store.delete_sessions(candidate_ids)
+            for session_id in candidate_ids:
+                self.sessions.pop(session_id, None)
+                self.memory_store.records.pop(session_id, None)
+
+        return {
+            "dry_run": dry_run,
+            "max_delete": normalized_max_delete,
+            "created_before": created_before,
+            "has_errors": has_errors,
+            "matched_count": len(candidate_ids),
+            "deleted_count": deleted_count,
+            "deleted_session_ids": candidate_ids,
         }
