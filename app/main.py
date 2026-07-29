@@ -3,9 +3,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from io import BytesIO
+import os
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
 from app.runtime import DemoAgentRuntime
@@ -32,6 +36,27 @@ from app.schemas import (
 app = FastAPI(title="AI Context-Aware Agent Helper")
 load_dotenv()
 runtime = DemoAgentRuntime()
+
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOW_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+static_dir = Path(__file__).resolve().parent / "static"
+if static_dir.exists():
+    app.mount("/ui", StaticFiles(directory=static_dir, html=True), name="ui")
 
 INTERNAL_ERROR_RESPONSE = {
     500: {
@@ -311,7 +336,15 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
                 serializable["type"] = serializable["type"].value
             yield f"data: {json.dumps(serializable)}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/sessions/{session_id}/replay", response_model=ReplayResponse, responses=SESSION_ROUTE_RESPONSES)

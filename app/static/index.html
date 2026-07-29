@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Context-Aware Agent Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/ui/styles.css" />
+  </head>
+  <body>
+    <div class="grain"></div>
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+
+    <main class="layout">
+      <header class="header card reveal" data-reveal>
+        <div>
+          <p class="eyebrow">Agent Frontend</p>
+          <h1>Context-Aware Agent Console</h1>
+          <p class="subhead">Live stream responses, inspect replay artifacts, and validate backend diagnostics.</p>
+        </div>
+        <div class="header-actions">
+          <button id="newSessionBtn" class="btn btn-ghost">New Session</button>
+          <button id="healthBtn" class="btn">Health</button>
+        </div>
+      </header>
+
+      <section class="panel card reveal" data-reveal>
+        <div class="panel-row">
+          <label for="apiBase">API Base</label>
+          <input id="apiBase" type="text" value="" placeholder="http://127.0.0.1:8000" />
+        </div>
+        <div class="panel-row split">
+          <div>
+            <label for="sessionId">Session ID</label>
+            <input id="sessionId" type="text" readonly />
+          </div>
+          <div>
+            <label for="status">Status</label>
+            <input id="status" type="text" readonly value="Idle" />
+          </div>
+        </div>
+      </section>
+
+      <section class="chat card reveal" data-reveal>
+        <div id="messages" class="messages"></div>
+        <form id="chatForm" class="composer">
+          <textarea id="messageInput" rows="3" placeholder="Ask something with memory context..."></textarea>
+          <div class="composer-actions">
+            <button type="button" id="replayBtn" class="btn btn-ghost">Load Replay</button>
+            <button type="submit" class="btn">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="replay card reveal" data-reveal>
+        <div class="section-head">
+          <h2>Replay</h2>
+          <span id="replayMeta" class="muted">No replay loaded</span>
+        </div>
+        <pre id="replayOutput" class="codeblock"></pre>
+      </section>
+    </main>
+
+    <script src="/ui/app.js" defer></script>
+  </body>
+</html>

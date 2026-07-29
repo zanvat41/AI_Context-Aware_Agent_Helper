@@ -26,6 +26,7 @@ venv/
 # Runtime artifacts
 *.db
 *.sqlite3
+.chroma/
 
 # OS files
 .DS_Store
@@ -33,3 +34,8 @@ Thumbs.db
 
 # Local documents
 OpenClaw_Commercial_Agent_Roles_JD.docx
+
+# JD artifacts
+jd_extracted.txt
+jd_*.txt
+*JD*.docx

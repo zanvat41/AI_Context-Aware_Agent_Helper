@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
+import os
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -13,6 +15,8 @@ from app.replay import build_replay_summary, validate_transcript
 from app.schemas import ChatMessage, MemoryRecord, RuntimeEventType
 from app.storage import SQLiteSessionStore
 from app.tools import build_lookup_knowledge_tool, build_lookup_memory_tool
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -33,6 +37,27 @@ class DemoAgentRuntime:
         self.model_mode, self.chain = build_demo_chain()
         self.lookup_memory_tool = build_lookup_memory_tool(self.memory_store)
         self.lookup_knowledge_tool = build_lookup_knowledge_tool(self.knowledge_base)
+        self.langsmith_enabled = os.getenv("LANGSMITH_TRACING", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self.langsmith_project = os.getenv("LANGSMITH_PROJECT", "ai-context-aware-agent-helper").strip()
+        self._log_retrieval_status()
+
+    def _log_retrieval_status(self) -> None:
+        status = self.knowledge_base.embedding_status()
+        logger.info(
+            "retrieval startup status backend=%s enabled=%s active=%s embedded_chunks=%s lexical_weight=%.3f semantic_weight=%.3f model=%s",
+            status["backend"],
+            status["enabled"],
+            status["active"],
+            status["embedded_chunks"],
+            status["lexical_weight"],
+            status["semantic_weight"],
+            status["embedding_model"] or "n/a",
+        )
 
     def create_session(self) -> SessionState:
         session_id = str(uuid4())
@@ -114,7 +139,14 @@ class DemoAgentRuntime:
                 yield event
 
             reply_parts: list[str] = []
-            for chunk in self.chain.stream(self._build_chain_input(state, message, memory_context)):
+            for chunk in self._chain_stream(
+                self._build_chain_input(state, message, memory_context),
+                self._build_chain_config(
+                    session_id=session_id,
+                    stage="chat_stream",
+                    message=message,
+                ),
+            ):
                 text_chunk = self._extract_chunk_text(chunk)
                 if not text_chunk:
                     continue
@@ -231,8 +263,42 @@ class DemoAgentRuntime:
         }
 
     def _invoke_reply(self, state: SessionState, message: str, memory_context: str) -> str:
-        output = self.chain.invoke(self._build_chain_input(state, message, memory_context))
+        output = self._chain_invoke(
+            self._build_chain_input(state, message, memory_context),
+            self._build_chain_config(session_id=state.session_id, stage="chat_invoke", message=message),
+        )
         return self._extract_chunk_text(output)
+
+    def _build_chain_config(self, session_id: str, stage: str, message: str) -> dict:
+        return {
+            "run_name": "chat_turn",
+            "tags": ["api", "chat", self.model_mode],
+            "metadata": {
+                "session_id": session_id,
+                "stage": stage,
+                "provider_mode": self.model_mode,
+                "message_chars": len(message),
+                "langsmith_project": self.langsmith_project,
+            },
+        }
+
+    def _chain_invoke(self, chain_input: dict, chain_config: dict) -> object:
+        try:
+            return self.chain.invoke(chain_input, config=chain_config)
+        except TypeError as exc:
+            # Keep compatibility with simple test doubles that only accept positional input.
+            if "unexpected keyword argument 'config'" not in str(exc):
+                raise
+            return self.chain.invoke(chain_input)
+
+    def _chain_stream(self, chain_input: dict, chain_config: dict):
+        try:
+            return self.chain.stream(chain_input, config=chain_config)
+        except TypeError as exc:
+            # Keep compatibility with simple test doubles that only accept positional input.
+            if "unexpected keyword argument 'config'" not in str(exc):
+                raise
+            return self.chain.stream(chain_input)
 
     def _finalize_turn(
         self,
@@ -355,6 +421,7 @@ class DemoAgentRuntime:
 
     def refresh_knowledge(self, limit: int = 5) -> dict[str, object]:
         self.knowledge_base.refresh()
+        self.knowledge_base.prepare_vector_index()
         return self.get_knowledge_status(limit=limit)
 
     def search_knowledge(self, query: str, limit: int = 3) -> dict[str, object]:
@@ -480,6 +547,7 @@ class DemoAgentRuntime:
         total_messages = self.session_store.count_all_messages()
         total_events = self.session_store.count_all_events()
         knowledge_summary = self.knowledge_base.summary()
+        retrieval_status = self.knowledge_base.embedding_status()
 
         return {
             "status": "ok",
@@ -499,6 +567,23 @@ class DemoAgentRuntime:
                 "base_path": str(knowledge_summary["base_path"]),
                 "chunk_count": int(knowledge_summary["chunk_count"]),
                 "source_count": int(knowledge_summary["source_count"]),
+            },
+            "retrieval": {
+                "storage_backend": str(retrieval_status["storage_backend"]),
+                "backend": str(retrieval_status["backend"]),
+                "enabled": bool(retrieval_status["enabled"]),
+                "active": bool(retrieval_status["active"]),
+                "lexical_weight": float(retrieval_status["lexical_weight"]),
+                "semantic_weight": float(retrieval_status["semantic_weight"]),
+                "embedded_chunks": int(retrieval_status["embedded_chunks"]),
+                "embedding_model": retrieval_status["embedding_model"],
+                "base_url": retrieval_status["base_url"],
+                "chroma_path": retrieval_status["chroma_path"],
+                "chroma_collection": retrieval_status["chroma_collection"],
+            },
+            "langsmith": {
+                "enabled": self.langsmith_enabled,
+                "project": self.langsmith_project,
             },
         }
 

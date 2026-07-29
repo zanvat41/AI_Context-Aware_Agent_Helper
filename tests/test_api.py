@@ -25,6 +25,19 @@ def test_diagnostics_endpoint_returns_runtime_database_and_knowledge_health(clie
         payload["database"]
     )
     assert {"base_path", "chunk_count", "source_count"} <= set(payload["knowledge"])
+    assert {
+        "storage_backend",
+        "backend",
+        "enabled",
+        "active",
+        "lexical_weight",
+        "semantic_weight",
+        "embedded_chunks",
+        "embedding_model",
+        "base_url",
+        "chroma_path",
+        "chroma_collection",
+    } <= set(payload["retrieval"])
 
 
 def test_diagnostics_runtime_failure_returns_structured_http_error(

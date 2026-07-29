@@ -81,6 +81,17 @@ def test_openapi_documents_diagnostics_contract(client: TestClient) -> None:
     )
 
 
+def test_openapi_documents_diagnostics_includes_retrieval_schema(client: TestClient) -> None:
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+
+    schema = response.json()
+    diagnostics_schema = schema["components"]["schemas"]["DiagnosticsResponse"]
+    retrieval_schema_ref = diagnostics_schema["properties"]["retrieval"]["$ref"]
+
+    assert retrieval_schema_ref == "#/components/schemas/RetrievalDiagnosticsResponse"
+
+
 def test_openapi_documents_not_found_detail_for_replay_404(client: TestClient) -> None:
     response = client.get("/openapi.json")
     assert response.status_code == 200

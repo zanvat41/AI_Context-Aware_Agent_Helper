@@ -43,6 +43,7 @@ def build_chat_model() -> tuple[str, BaseChatModel | RunnableLambda]:
             base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
             model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
             temperature=0,
+            streaming=True,
         )
         return mode, model
 
@@ -53,6 +54,7 @@ def build_chat_model() -> tuple[str, BaseChatModel | RunnableLambda]:
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             model=os.getenv("OLLAMA_MODEL", "llama3.1"),
             temperature=0,
+            streaming=True,
         )
         return mode, model
 

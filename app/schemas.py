@@ -172,6 +172,25 @@ class KnowledgeDiagnosticsResponse(BaseModel):
     source_count: int
 
 
+class RetrievalDiagnosticsResponse(BaseModel):
+    storage_backend: str
+    backend: str
+    enabled: bool
+    active: bool
+    lexical_weight: float
+    semantic_weight: float
+    embedded_chunks: int
+    embedding_model: str | None = None
+    base_url: str | None = None
+    chroma_path: str | None = None
+    chroma_collection: str | None = None
+
+
+class LangSmithDiagnosticsResponse(BaseModel):
+    enabled: bool
+    project: str
+
+
 class RuntimeDiagnosticsResponse(BaseModel):
     active_sessions: int
     max_transcript_messages: int
@@ -183,6 +202,8 @@ class DiagnosticsResponse(BaseModel):
     runtime: RuntimeDiagnosticsResponse
     database: DatabaseDiagnosticsResponse
     knowledge: KnowledgeDiagnosticsResponse
+    retrieval: RetrievalDiagnosticsResponse
+    langsmith: LangSmithDiagnosticsResponse
 
 
 class KnowledgeChunkResponse(BaseModel):
