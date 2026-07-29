@@ -15,6 +15,48 @@ A FastAPI-based context-aware chat agent demo with:
 - Retrieval diagnostics (backend, embedding, and index status)
 - LangSmith metadata-enriched traces for chat turns
 
+## Technical Capabilities
+
+This project is built to showcase production-style agent runtime capabilities.
+
+- Runtime loop and orchestration:
+  - Turn lifecycle from user input to model output, tool invocation, transcript persistence, and replayability.
+  - Stream and non-stream paths share a common runtime flow to keep behavior consistent.
+
+- Streaming and event model:
+  - SSE endpoint emits session, delta, final, tool, and error events.
+  - Anti-buffering headers and robust SSE parsing improve long-response behavior.
+
+- Context and memory management:
+  - Prompt assembly merges system prompt, history, memory hits, and knowledge hits.
+  - Transcript compaction preserves system instruction and recent tail to control context size.
+  - Session rehydration rebuilds minimal searchable memory from persisted user turns.
+
+- RAG and retrieval:
+  - Markdown/text corpus is chunked, scored lexically, and optionally enhanced semantically.
+  - Chroma-backed vector retrieval is supported with fallback to in-memory retrieval when unavailable.
+  - Retrieval diagnostics expose backend mode, embedding status, and effective weighting.
+
+- Provider abstraction and reliability:
+  - Provider selection supports demo, DeepSeek, and Ollama through a unified chain interface.
+  - Retry and fallback behavior exists in embedding and retrieval paths.
+  - Structured API errors and typed responses simplify frontend and integration handling.
+
+- Observability and quality gates:
+  - LangSmith trace metadata includes stage/session/model tags for debugging and comparison.
+  - Test suite covers API contracts, retrieval behavior, replay semantics, and runtime failure modes.
+
+## End-to-End Turn Flow
+
+1. Receive user turn via `POST /chat` or `POST /chat/stream`.
+2. Resolve or create session state.
+3. Retrieve memory hits and knowledge hits.
+4. Optionally invoke runtime tools (`lookup_memory`, `lookup_knowledge`) based on trigger intent.
+5. Build model input from system prompt + memory/knowledge context + history + user input.
+6. Generate response (streaming deltas or full response).
+7. Persist assistant turn and runtime events.
+8. Expose replay/export artifacts for validation and debugging.
+
 ## Project Structure
 
 - `app/main.py`: FastAPI app and routes
